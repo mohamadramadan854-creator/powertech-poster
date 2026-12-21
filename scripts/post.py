@@ -1,0 +1,166 @@
+"""Powertech Instagram poster.
+
+Reads posts/queue.json and publishes every post that is approved, not yet
+posted, and due (its Dubai date and time has passed). Uses the official
+Instagram API, so no password is ever stored.
+
+Commands:
+  python scripts/post.py check   -> confirms the access key works (prints the account name only)
+  python scripts/post.py run     -> posts what is due (only when config.json has "live": true)
+
+The access key comes from the IG_ACCESS_TOKEN environment variable, which
+GitHub fills in from the repository's secrets. It is never printed.
+"""
+
+import datetime as dt
+import json
+import os
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+CONFIG_PATH = os.path.join(ROOT, "config.json")
+QUEUE_PATH = os.path.join(ROOT, "posts", "queue.json")
+IMAGES_DIR = os.path.join(ROOT, "posts", "images")
+
+# Instagram API with Facebook Login uses graph.facebook.com,
+# Instagram API with Instagram Login uses graph.instagram.com.
+# We try both and keep whichever accepts the key.
+HOSTS = ["graph.facebook.com", "graph.instagram.com"]
+
+
+def load_json(path):
+    with open(path, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+def save_json(path, data):
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2, ensure_ascii=False)
+        f.write("\n")
+
+
+def token():
+    t = os.environ.get("IG_ACCESS_TOKEN", "").strip()
+    if not t:
+        sys.exit("No access key found. Add IG_ACCESS_TOKEN in the repository's secrets.")
+    return t
+
+
+def call(host, version, path, method="GET", params=None):
+    params = dict(params or {})
+    url = f"https://{host}/{version}/{path}"
+    headers = {"Authorization": f"Bearer {token()}"}
+    data = None
+    if method == "GET":
+        if params:
+            url += "?" + urllib.parse.urlencode(params)
+    else:
+        data = urllib.parse.urlencode(params).encode()
+    req = urllib.request.Request(url, data=data, method=method, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            return json.loads(resp.read().decode())
+    except urllib.error.HTTPError as e:
+        body = e.read().decode(errors="replace")
+        try:
+            msg = json.loads(body).get("error", {}).get("message", body)
+        except ValueError:
+            msg = body
+        raise RuntimeError(f"{host} answered {e.code}: {msg}") from None
+
+
+def find_host(cfg):
+    errors = []
+    for host in HOSTS:
+        try:
+            info = call(host, cfg["api_version"], cfg["ig_user_id"], params={"fields": "username"})
+            return host, info.get("username", "?")
+        except RuntimeError as e:
+            errors.append(str(e))
+    sys.exit("The access key didn't work on either Instagram host:\n" + "\n".join(errors))
+
+
+def repo_raw_base():
+    repo = os.environ.get("GITHUB_REPOSITORY", "mohamadramadan854-creator/powertech-poster")
+    branch = os.environ.get("GITHUB_REF_NAME", "main")
+    return f"https://raw.githubusercontent.com/{repo}/{branch}/posts/images/"
+
+
+def due(post, now_local):
+    when = dt.datetime.strptime(f"{post['date']} {post['time']}", "%Y-%m-%d %H:%M")
+    return when <= now_local
+
+
+def publish(host, cfg, post):
+    image = post["image"]
+    if not image.lower().endswith((".jpg", ".jpeg")):
+        raise RuntimeError(f"{image} isn't a JPEG. Instagram only takes JPEG photos.")
+    if not os.path.exists(os.path.join(IMAGES_DIR, image)):
+        raise RuntimeError(f"{image} isn't in posts/images.")
+    image_url = repo_raw_base() + urllib.parse.quote(image)
+    v, ig = cfg["api_version"], cfg["ig_user_id"]
+
+    container = call(host, v, f"{ig}/media", "POST",
+                     {"image_url": image_url, "caption": post.get("caption", "")})
+    cid = container["id"]
+
+    # Wait until Instagram has finished fetching the photo (checks once a minute, up to 5 minutes).
+    for _ in range(6):
+        status = call(host, v, cid, params={"fields": "status_code"}).get("status_code")
+        if status == "FINISHED":
+            break
+        if status in ("ERROR", "EXPIRED"):
+            raise RuntimeError(f"Instagram couldn't prepare {image} (status {status}).")
+        time.sleep(60)
+    else:
+        raise RuntimeError(f"Instagram was still preparing {image} after 5 minutes.")
+
+    result = call(host, v, f"{ig}/media_publish", "POST", {"creation_id": cid})
+    return result["id"]
+
+
+def main():
+    cmd = sys.argv[1] if len(sys.argv) > 1 else "run"
+    cfg = load_json(CONFIG_PATH)
+    host, username = find_host(cfg)
+    print(f"Access key works for @{username} (via {host}).")
+    if cmd == "check":
+        return
+
+    queue = load_json(QUEUE_PATH)
+    now_local = dt.datetime.utcnow() + dt.timedelta(hours=cfg.get("timezone_offset_hours", 4))
+    waiting = [p for p in queue if p.get("approved") and not p.get("posted_id") and due(p, now_local)]
+    if not waiting:
+        print("Nothing due right now.")
+        return
+    if not cfg.get("live"):
+        for p in waiting:
+            print(f"Would post {p['image']} (scheduled {p['date']} {p['time']} Dubai). Live mode is off, so nothing was posted.")
+        return
+
+    changed = False
+    failed = False
+    for p in waiting:
+        try:
+            media_id = publish(host, cfg, p)
+            p["posted_id"] = media_id
+            p["posted_at"] = now_local.strftime("%Y-%m-%d %H:%M")
+            changed = True
+            print(f"Posted {p['image']}.")
+        except RuntimeError as e:
+            p["last_error"] = str(e)
+            changed = True
+            failed = True
+            print(f"Couldn't post {p['image']}: {e}")
+    if changed:
+        save_json(QUEUE_PATH, queue)
+    if failed:
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

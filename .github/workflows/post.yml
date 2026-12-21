@@ -1,0 +1,49 @@
+name: Post to Instagram
+
+on:
+  schedule:
+    # Every hour, at 7 minutes past (GitHub runs this on its own computers, so no laptop needs to stay on).
+    - cron: "7 * * * *"
+  workflow_dispatch:
+    inputs:
+      command:
+        description: "check = test the access key only, run = post what is due"
+        required: true
+        default: "check"
+        type: choice
+        options:
+          - check
+          - run
+
+permissions:
+  contents: write
+
+concurrency:
+  group: instagram-poster
+  cancel-in-progress: false
+
+jobs:
+  post:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Post what is due
+        env:
+          IG_ACCESS_TOKEN: ${{ secrets.IG_ACCESS_TOKEN }}
+        run: python scripts/post.py "${{ github.event.inputs.command || 'run' }}"
+
+      - name: Save which posts went out
+        if: always()
+        run: |
+          if [ -n "$(git status --porcelain posts/queue.json)" ]; then
+            git config user.name "powertech-poster"
+            git config user.email "powertech-poster@users.noreply.github.com"
+            git add posts/queue.json
+            git commit -m "Mark posted items"
+            git push
+          fi
