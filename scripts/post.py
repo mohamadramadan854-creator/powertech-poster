@@ -95,29 +95,49 @@ def due(post, now_local):
     return when <= now_local
 
 
-def publish(host, cfg, post):
-    image = post["image"]
+def image_url_for(image):
     if not image.lower().endswith((".jpg", ".jpeg")):
         raise RuntimeError(f"{image} isn't a JPEG. Instagram only takes JPEG photos.")
     if not os.path.exists(os.path.join(IMAGES_DIR, image)):
         raise RuntimeError(f"{image} isn't in posts/images.")
-    image_url = repo_raw_base() + urllib.parse.quote(image)
-    v, ig = cfg["api_version"], cfg["ig_user_id"]
+    return repo_raw_base() + urllib.parse.quote(image)
 
-    container = call(host, v, f"{ig}/media", "POST",
-                     {"image_url": image_url, "caption": post.get("caption", "")})
-    cid = container["id"]
 
-    # Wait until Instagram has finished fetching the photo (checks once a minute, up to 5 minutes).
+def wait_ready(host, v, cid, label):
+    # Checks once a minute, up to 5 minutes, as Meta's docs suggest.
     for _ in range(6):
         status = call(host, v, cid, params={"fields": "status_code"}).get("status_code")
         if status == "FINISHED":
-            break
+            return
         if status in ("ERROR", "EXPIRED"):
-            raise RuntimeError(f"Instagram couldn't prepare {image} (status {status}).")
+            raise RuntimeError(f"Instagram couldn't prepare {label} (status {status}).")
         time.sleep(60)
+    raise RuntimeError(f"Instagram was still preparing {label} after 5 minutes.")
+
+
+def publish(host, cfg, post):
+    v, ig = cfg["api_version"], cfg["ig_user_id"]
+    images = post.get("images") or [post["image"]]
+    caption = post.get("caption", "")
+
+    if len(images) == 1:
+        container = call(host, v, f"{ig}/media", "POST",
+                         {"image_url": image_url_for(images[0]), "caption": caption})
+        cid = container["id"]
+        wait_ready(host, v, cid, images[0])
     else:
-        raise RuntimeError(f"Instagram was still preparing {image} after 5 minutes.")
+        if len(images) > 10:
+            raise RuntimeError("A carousel can have at most 10 photos.")
+        children = []
+        for img in images:
+            child = call(host, v, f"{ig}/media", "POST",
+                         {"image_url": image_url_for(img), "is_carousel_item": "true"})
+            wait_ready(host, v, child["id"], img)
+            children.append(child["id"])
+        container = call(host, v, f"{ig}/media", "POST",
+                         {"media_type": "CAROUSEL", "children": ",".join(children), "caption": caption})
+        cid = container["id"]
+        wait_ready(host, v, cid, "the carousel")
 
     result = call(host, v, f"{ig}/media_publish", "POST", {"creation_id": cid})
     return result["id"]
@@ -139,7 +159,7 @@ def main():
         return
     if not cfg.get("live"):
         for p in waiting:
-            print(f"Would post {p['image']} (scheduled {p['date']} {p['time']} Dubai). Live mode is off, so nothing was posted.")
+            print(f"Would post {', '.join(p.get('images') or [p.get('image','?')])} (scheduled {p['date']} {p['time']} Dubai). Live mode is off, so nothing was posted.")
         return
 
     changed = False
@@ -150,12 +170,12 @@ def main():
             p["posted_id"] = media_id
             p["posted_at"] = now_local.strftime("%Y-%m-%d %H:%M")
             changed = True
-            print(f"Posted {p['image']}.")
+            print(f"Posted {p.get('image') or p['images'][0]} post.")
         except RuntimeError as e:
             p["last_error"] = str(e)
             changed = True
             failed = True
-            print(f"Couldn't post {p['image']}: {e}")
+            print(f"Couldn't post {p.get('image') or p['images'][0]}: {e}")
     if changed:
         save_json(QUEUE_PATH, queue)
     if failed:

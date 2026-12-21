@@ -18,6 +18,7 @@ It runs on GitHub's free scheduler every hour, so no laptop has to stay on.
 }
 ```
 
+- For a post with several photos (up to 10), use `"images": ["a.jpg", "b.jpg"]` instead of `"image"`.
 - `date` and `time` are Dubai time.
 - A post only goes out once `approved` is `true`. Mohamad approves every post before it goes live.
 - After posting, the script adds `posted_id` to that entry so it never posts twice.
