@@ -7,6 +7,7 @@ Instagram API, so no password is ever stored.
 Commands:
   python scripts/post.py check   -> confirms the access key works (prints the account name only)
   python scripts/post.py run     -> posts what is due (only when config.json has "live": true)
+  python scripts/post.py recent  -> lists the last few posts with likes and comments
 
 The access key comes from the IG_ACCESS_TOKEN environment variable, which
 GitHub fills in from the repository's secrets. It is never printed.
@@ -115,6 +116,23 @@ def wait_ready(host, v, cid, label):
     raise RuntimeError(f"Instagram was still preparing {label} after 5 minutes.")
 
 
+def recent_media(host, cfg, limit=25):
+    data = call(host, cfg["api_version"], f"{cfg['ig_user_id']}/media",
+                params={"fields": "id,caption,timestamp,like_count,comments_count,permalink", "limit": limit})
+    return data.get("data", [])
+
+
+def already_posted(host, cfg, post):
+    """Safety net: if a post with the same caption is already on the account, don't post it again."""
+    want = (post.get("caption") or "").strip()
+    if not want:
+        return None
+    for m in recent_media(host, cfg):
+        if (m.get("caption") or "").strip() == want:
+            return m["id"]
+    return None
+
+
 def publish(host, cfg, post):
     v, ig = cfg["api_version"], cfg["ig_user_id"]
     images = post.get("images") or [post["image"]]
@@ -150,6 +168,12 @@ def main():
     print(f"Access key works for @{username} (via {host}).")
     if cmd == "check":
         return
+    if cmd == "recent":
+        for m in recent_media(host, cfg, limit=6):
+            first = (m.get("caption") or "").strip().splitlines()
+            print(f"{m.get('timestamp')}  id {m['id']}  likes {m.get('like_count')}  comments {m.get('comments_count')}  "
+                  f"{m.get('permalink')}  | {first[2] if len(first) > 2 else (first[0] if first else '')}")
+        return
 
     queue = load_json(QUEUE_PATH)
     now_local = dt.datetime.utcnow() + dt.timedelta(hours=cfg.get("timezone_offset_hours", 4))
@@ -166,6 +190,13 @@ def main():
     failed = False
     for p in waiting:
         try:
+            existing = already_posted(host, cfg, p)
+            if existing:
+                p["posted_id"] = existing
+                p["posted_at"] = now_local.strftime("%Y-%m-%d %H:%M")
+                changed = True
+                print(f"Already on Instagram, not posting again: {p.get('image') or p['images'][0]}")
+                continue
             media_id = publish(host, cfg, p)
             p["posted_id"] = media_id
             p["posted_at"] = now_local.strftime("%Y-%m-%d %H:%M")

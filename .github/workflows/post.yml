@@ -14,6 +14,7 @@ on:
         options:
           - check
           - run
+          - recent
 
 permissions:
   contents: write
@@ -26,7 +27,11 @@ jobs:
   post:
     runs-on: ubuntu-latest
     steps:
+      # Always start from the newest main, not the commit that started the run,
+      # so a run that waited in line sees posts the run before it already marked.
       - uses: actions/checkout@v4
+        with:
+          ref: main
 
       - uses: actions/setup-python@v5
         with:
