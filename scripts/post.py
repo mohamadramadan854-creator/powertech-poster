@@ -168,6 +168,21 @@ def main():
     print(f"Access key works for @{username} (via {host}).")
     if cmd == "check":
         return
+    if cmd == "delete-duplicate":
+        # Deletes one post, and only if another post on the account has the exact same caption.
+        target = os.environ.get("MEDIA_ID", "").strip()
+        if not target:
+            sys.exit("No post id given.")
+        media = recent_media(host, cfg, limit=25)
+        mine = next((m for m in media if m["id"] == target), None)
+        if not mine:
+            sys.exit("That post isn't among the account's recent posts. Nothing deleted.")
+        twins = [m for m in media if m["id"] != target and (m.get("caption") or "").strip() == (mine.get("caption") or "").strip()]
+        if not twins:
+            sys.exit("That post has no duplicate, so it was not deleted.")
+        result = call(host, cfg["api_version"], target, "DELETE")
+        print(f"Deleted duplicate post {target} (likes {mine.get('like_count')}, comments {mine.get('comments_count')}). Kept {twins[0]['id']}. Answer: {result}")
+        return
     if cmd == "recent":
         for m in recent_media(host, cfg, limit=6):
             first = (m.get("caption") or "").strip().splitlines()
